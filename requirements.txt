@@ -3,3 +3,4 @@ yfinance
 feedparser
 pandas
 numpy
+altair
