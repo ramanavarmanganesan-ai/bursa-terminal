@@ -1,13 +1,32 @@
 import math, re
 from pathlib import Path
 from urllib.parse import quote
-import numpy as np, pandas as pd, streamlit as st, yfinance as yf, feedparser
+import altair as alt
+import numpy as np
+import pandas as pd
+import streamlit as st
+import yfinance as yf
+import feedparser
 
 T = 0.005  # Bursa tick size below RM1 (used by original screener/backtest)
 LOG = Path(__file__).with_name("signals_log.csv")
 RED = r"pn17|gn3|suspen|fraud|macc|probe|raid|default|winding|placement|rights issue|unusual market|\buma\b|net loss|lawsuit|freez"
 GOOD = r"contract|award|secures|profit (up|rise|jump)|dividend|acqui|partnership|buyback"
+
 st.set_page_config("Bursa Terminal", layout="wide")
+
+st.markdown(
+    """
+    <style>
+      [data-testid="stSidebar"], [data-testid="collapsedControl"] { display: none !important; }
+      .block-container { padding-top: 1.15rem; padding-bottom: 2rem; max-width: 1380px; }
+      [data-testid="stMetricValue"] { font-variant-numeric: tabular-nums; font-size: 1.35rem; }
+      [data-testid="stMetricDelta"] { font-variant-numeric: tabular-nums; }
+      div[data-testid="stExpander"] { border: 1px solid rgba(148,163,184,0.22); border-radius: 10px; }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
 
 down = lambda p: round(math.floor(p / T + 1e-9) * T, 3)
 up = lambda p: round(math.ceil(p / T - 1e-9) * T, 3)
@@ -27,26 +46,35 @@ def down_t(p, tick):
 def up_t(p, tick):
     return round(math.ceil(p / tick - 1e-9) * tick, 3)
 
-s = st.sidebar
-if s.button("Refresh data", type="primary"):
-    st.cache_data.clear()
-min_px = s.number_input("Lowest price (RM)", .05, .90, .15, .05)
-min_val = s.number_input("Min daily value traded (RM)", 50000, 10000000, 300000, 50000)
-sm = s.slider("Stop loss (x ATR)", 1.0, 3.0, 1.5, .1)
-rr = s.slider("Reward : risk", 1.0, 4.0, 2.0, .5)
-hold = s.slider("Max holding days", 3, 30, 10)
-brok = s.number_input("Brokerage %", 0.0, 1.0, .10, .01)
-min_brok = s.number_input("Minimum brokerage (RM)", 0.0, 50.0, 8.0, 1.0)
-risk_rm = s.number_input("Max loss per trade (RM)", 50, 100000, 200, 50)
-pct_fee = (brok * 1.08 + .0324 + .1) / 100  # brokerage+SST, clearing+SST, stamp
+top_l, top_r = st.columns([5, 1])
+with top_l:
+    st.title("Bursa terminal")
+with top_r:
+    if st.button("Refresh data", type="primary", use_container_width=True):
+        st.cache_data.clear()
+        st.rerun()
+
+with st.expander("Terminal Parameters (Screener, Risk & Fees)", expanded=False):
+    r1 = st.columns(5)
+    min_px = r1[0].number_input("Lowest price (RM)", 0.05, 0.90, 0.15, 0.05)
+    min_val = r1[1].number_input("Min daily value traded (RM)", 50000, 10000000, 300000, 50000)
+    sm = r1[2].slider("Stop loss (x ATR)", 1.0, 3.0, 1.5, 0.1)
+    rr = r1[3].slider("Reward : risk", 1.0, 4.0, 2.0, 0.5)
+    hold = r1[4].slider("Max holding days", 3, 30, 10)
+
+    r2 = st.columns(4)
+    brok = r2[0].number_input("Brokerage %", 0.0, 1.0, 0.10, 0.01)
+    min_brok = r2[1].number_input("Minimum brokerage (RM)", 0.0, 50.0, 8.0, 1.0)
+    risk_rm = r2[2].number_input("Max loss per trade (RM)", 50, 100000, 200, 50)
+    pct_fee = (brok * 1.08 + 0.0324 + 0.1) / 100  # brokerage+SST, clearing+SST, stamp
 
 def fees(v):
-    return (max(v * brok / 100, min_brok) + min(v * .0003, 1000)) * 1.08 + min(math.ceil(v / 1000), 1000)
+    return (max(v * brok / 100, min_brok) + min(v * 0.0003, 1000)) * 1.08 + min(math.ceil(v / 1000), 1000)
 
 @st.cache_data(ttl=3600, show_spinner="Finding stocks below RM1...")
 def universe(lo):
     Q = yf.EquityQuery
-    q = Q("and", [Q("eq", ["region", "my"]), Q("btwn", ["intradayprice", lo, .995]),
+    q = Q("and", [Q("eq", ["region", "my"]), Q("btwn", ["intradayprice", lo, 0.995]),
                   Q("gt", ["avgdailyvol3m", 300000])])
     out = {}
     for off in range(0, 1500, 250):
@@ -95,12 +123,13 @@ def analyse(d):
     g = c.diff()
     rsi = 100 - 100 / (1 + g.clip(lower=0).ewm(alpha=1/14).mean() / (-g.clip(upper=0)).ewm(alpha=1/14).mean())
     vr = v / v.shift().rolling(20).mean()
-    base = (((c * v).rolling(20).median() >= min_val) & c.between(min_px, .995) & (e20 > e50)
-            & (c > e50) & (c.pct_change() < .15) & (rsi < 75))
+    base = (((c * v).rolling(20).median() >= min_val) & c.between(min_px, 0.995) & (e20 > e50)
+            & (c > e50) & (c.pct_change() < 0.15) & (rsi < 75))
     base.iloc[:60] = False
     return atr, vr, {
         "Breakout": base & (c > h.shift().rolling(20).max()) & (vr >= 2),
-        "Pullback": base & (l.rolling(3).min() <= e20 * 1.01) & (c > h.shift()) & rsi.between(45, 65) & (vr >= 1.2)}
+        "Pullback": base & (l.rolling(3).min() <= e20 * 1.01) & (c > h.shift()) & rsi.between(45, 65) & (vr >= 1.2),
+    }
 
 def trade(d, i, a, sm, rr, hold):
     if i + 1 >= len(d) or not a > 0:
@@ -145,14 +174,19 @@ def stats(t):
     if t.empty:
         return dict(trades=0, win_pct=0.0, avg_net_pct=0.0, profit_factor=0.0)
     loss = -t.ret[t.ret < 0].sum()
-    return dict(trades=len(t), win_pct=round((t.ret > 0).mean() * 100, 1),
-                avg_net_pct=round(t.ret.mean() * 100, 2),
-                profit_factor=round(t.ret[t.ret > 0].sum() / loss, 2) if loss else 0.0)
+    return dict(
+        trades=len(t),
+        win_pct=round((t.ret > 0).mean() * 100, 1),
+        avg_net_pct=round(t.ret.mean() * 100, 2),
+        profit_factor=round(t.ret[t.ret > 0].sum() / loss, 2) if loss else 0.0,
+    )
 
 @st.cache_data(ttl=900)
 def macro():
-    tickers = {"FBM KLCI": "^KLSE", "S&P 500": "^GSPC", "Hang Seng": "^HSI", "VIX": "^VIX",
-               "Brent oil": "BZ=F", "Gold": "GC=F", "USD/MYR": "MYR=X"}
+    tickers = {
+        "FBM KLCI": "^KLSE", "S&P 500": "^GSPC", "Hang Seng": "^HSI", "VIX": "^VIX",
+        "Brent oil": "BZ=F", "Gold": "GC=F", "USD/MYR": "MYR=X",
+    }
     out = {}
     for n, t in tickers.items():
         c = yf.Ticker(t).history(period="6mo").Close.dropna()
@@ -177,7 +211,34 @@ def show_news(items):
         icon = "🚨" if tg == "RED" else "🟢" if tg == "GOOD" else "⚪"
         st.markdown(f"{icon} **[{tg}]** [{title}]({link})")
 
-st.title("Bursa terminal")
+def render_chart(close_s, ema20_s, ema50_s, levels=None):
+    df = pd.DataFrame({
+        "Date": close_s.index,
+        "Close": close_s.values,
+        "EMA20": ema20_s.values,
+        "EMA50": ema50_s.values,
+    })
+    melted = df.melt("Date", var_name="Series", value_name="Price")
+    base = alt.Chart(melted).mark_line(strokeWidth=2).encode(
+        x=alt.X("Date:T", title=None),
+        y=alt.Y("Price:Q", scale=alt.Scale(zero=False), title="MYR"),
+        color=alt.Color("Series:N", legend=alt.Legend(orient="top")),
+        tooltip=["Date:T", "Series:N", alt.Tooltip("Price:Q", format=".3f")],
+    )
+    layers = [base]
+    if levels:
+        lvl_df = pd.DataFrame([{"Level": k, "Price": v} for k, v in levels.items()])
+        rules = alt.Chart(lvl_df).mark_rule(strokeDash=[5, 4], strokeWidth=1.5).encode(
+            y="Price:Q",
+            color=alt.Color("Level:N", scale=alt.Scale(
+                domain=["Entry", "SL", "TP"],
+                range=["#38bdf8", "#f87171", "#4ade80"],
+            )),
+            tooltip=["Level:N", alt.Tooltip("Price:Q", format=".3f")],
+        )
+        layers.append(rules)
+    st.altair_chart(alt.layer(*layers).properties(height=320).interactive(), use_container_width=True)
+
 m = macro()
 score = sum(m[k][2] for k in ("FBM KLCI", "S&P 500", "Hang Seng") if k in m)
 score += ("VIX" in m and m["VIX"][0] < 20) + ("USD/MYR" in m and not m["USD/MYR"][2])
@@ -206,6 +267,7 @@ data = prices(tuple(sorted(set(names) | set(log.sym))))
 if not data:
     st.error("No price data came back. Wait a few minutes, then press Refresh data.")
     st.stop()
+
 bt = backtest(data, (sm, rr, hold, min_px, min_val, pct_fee))
 end = max(d.index[-1] for d in data.values())
 cut = end - pd.DateOffset(months=18)
@@ -233,18 +295,21 @@ for sym, d in data.items():
                                 ("market risk-off", mood == "Risk-off"), ("red-flag news", red)) if bad]
         own = bt[(bt.sym == sym) & (bt.strat == name)]
         wins = bt[(bt.strat == name) & (bt.how == "TP")].days
-        picks.append(dict(verdict="WATCH" if why else "BUY", code=sym, name=names[sym], setup=name,
-                          entry=e, max_buy=max(down(c * 1.03), e), sl=sl, tp=up(e + rr * (e - sl)),
-                          typical_days_to_tp=int(wins.median()) if len(wins) else None, max_days=hold,
-                          volume_x=round(float(vr.iat[-1]), 1),
-                          own_history=f"{(own.ret > 0).sum()}/{len(own)} won", why=", ".join(why)))
+        picks.append(dict(
+            verdict="WATCH" if why else "BUY", code=sym, name=names[sym], setup=name,
+            entry=e, max_buy=max(down(c * 1.03), e), sl=sl, tp=up(e + rr * (e - sl)),
+            typical_days_to_tp=int(wins.median()) if len(wins) else None, max_days=hold,
+            volume_x=round(float(vr.iat[-1]), 1),
+            own_history=f"{(own.ret > 0).sum()}/{len(own)} won", why=", ".join(why),
+        ))
 
-new_rows = pd.DataFrame([dict(date=end, sym=p["code"], strat=p["setup"], verdict=p["verdict"],
-                              sm=sm, rr=rr, hold=hold) for p in picks], columns=cols)
+new_rows = pd.DataFrame([
+    dict(date=end, sym=p["code"], strat=p["setup"], verdict=p["verdict"], sm=sm, rr=rr, hold=hold)
+    for p in picks
+], columns=cols)
 log = pd.concat([log, new_rows]).drop_duplicates(["date", "sym", "strat"])
 log.to_csv(LOG, index=False)
 
-# Dropdown categories so you never have to memorize codes
 watch_list = sorted([x.strip() for x in watch.read_text().splitlines() if x.strip()]) if watch.exists() else []
 categories = {
     "Screened Sub-RM1 (Live)": sorted(names.keys()),
@@ -255,15 +320,11 @@ categories = {
 t0, t1, t2, t3, t4 = st.tabs(["Stock Analyzer (Sifu)", "Today's picks", "Backtest", "Forward test", "Market news"])
 
 with t0:
-    st.caption("Pick from a category dropdown or type any 4-digit code. Entry, SL, and TP stay locked until safety gates pass.")
+    st.caption("Pick from a category dropdown or enter any 4-digit code. Entry, SL, and TP stay locked until safety gates pass.")
     col_cat, col_stock, col_custom = st.columns([2, 3, 2])
     cat = col_cat.selectbox("Category", list(categories.keys()))
     pool = categories[cat] or sorted(names.keys())
-    picked = col_stock.selectbox(
-        "Select stock",
-        pool,
-        format_func=lambda x: f"{x} — {names.get(x, x)}",
-    )
+    picked = col_stock.selectbox("Select stock", pool, format_func=lambda x: f"{x} — {names.get(x, x)}")
     custom_raw = col_custom.text_input("Optional: type 4-digit code", placeholder="e.g. 5347").strip().upper()
     sym_in = (f"{custom_raw}.KL" if re.fullmatch(r"\d{4}", custom_raw) else custom_raw) if custom_raw else picked
 
@@ -311,7 +372,6 @@ with t0:
         macro_ok = mood != "Risk-off"
         all_clear = trend_ok and liq_ok and rsi_ok and news_ok and macro_ok
 
-        # Decision Hero Banner
         if red_hit:
             st.error(f"🛑 SIFU VERDICT: BLOCKED — Red-flag news detected for {sname} ({sym_in}). Entry, SL, and TP are locked.")
         elif all_clear:
@@ -319,7 +379,6 @@ with t0:
         else:
             st.warning(f"⚠️ SIFU VERDICT: HOLD / WATCH — {sname} ({sym_in}) has unpassed safety gate(s). Review before acting.")
 
-        # Top KPI strip
         k1, k2, k3, k4, k5 = st.columns(5)
         k1.metric("Last close", f"RM {px:.3f}", f"{chg_pct:+.2f}%")
         k2.metric("Trend (EMA20/50)", "Uptrend" if e20_v > e50_v else "Downtrend", f"{((e20_v/e50_v)-1)*100:+.1f}%")
@@ -327,11 +386,24 @@ with t0:
         k4.metric("Volume vs 20d", f"{vr_v:.2f}x", "High" if vr_v >= 1.5 else "Normal")
         k5.metric("52W Range", f"{lo52:.3f} - {hi52:.3f}", f"{((px/hi52)-1)*100:+.1f}% from high")
 
-        # 2-column layout: Chart left, Gatekeeper & News right
+        st.divider()
+        allow_plan = st.checkbox(
+            "Unlock Entry, SL, TP & Lot Planner (auto-enabled only when all gates pass)",
+            value=all_clear,
+            key=f"unlock_{sym_in}",
+        )
+
+        levels = None
+        if allow_plan:
+            entry = up_t(px + tick, tick)
+            sl = max(tick, down_t(min(entry - sm * atr_v, entry - 2 * tick), tick))
+            tp = up_t(entry + rr * (entry - sl), tick)
+            levels = {"Entry": entry, "SL": sl, "TP": tp}
+
         left, right = st.columns([3, 2])
         with left:
             st.markdown("#### Price & Moving Averages (120 sessions)")
-            st.line_chart(pd.DataFrame({"Close": c.tail(120), "EMA20": e20.tail(120), "EMA50": e50.tail(120)}))
+            render_chart(c.tail(120), e20.tail(120), e50.tail(120), levels=levels)
             if re.fullmatch(r"\d{4}\.KL", sym_in):
                 st.markdown(f"[Open {sym_in} on KLSE Screener](https://www.klsescreener.com/v2/stocks/view/{sym_in[:4]})")
 
@@ -349,20 +421,10 @@ with t0:
             st.markdown("#### Recent News")
             show_news(stock_news)
 
-        # Strictly gated Entry / SL / TP & Lot Planner
-        st.divider()
         st.markdown(f"#### Trade & Lot Planner (tick size RM {tick:.3f})")
-        allow_plan = st.checkbox(
-            "Unlock Entry, SL, TP & Lot Planner (auto-enabled only when all gates pass)",
-            value=all_clear,
-            key=f"unlock_{sym_in}",
-        )
         if not allow_plan:
             st.info("Entry, SL, TP, and lot sizing are **locked** because one or more safety gates did not pass. Check the box above only if you want to simulate manually.")
         else:
-            entry = up_t(px + tick, tick)
-            sl = max(tick, down_t(min(entry - sm * atr_v, entry - 2 * tick), tick))
-            tp = up_t(entry + rr * (entry - sl), tick)
             per_share_risk = max(tick, entry - sl + tick)
             fit = max(1, int(risk_rm // (per_share_risk * 100)))
             lots = st.number_input(f"Lots (100 shares each) for {sym_in}. Max loss RM {risk_rm} allows ~{fit}", 1, 100000, fit, key=f"lots_{sym_in}")
@@ -413,9 +475,11 @@ with t3:
             continue
         i = d.index.get_loc(r.date)
         t = trade(d, i, analyse(d)[0].iat[i], r.sm, r.rr, int(r.hold))
-        res.append(dict(date=r.date.date(), code=r.sym, setup=r.strat, verdict=r.verdict,
-                        status=t["how"] if t else "WAITING" if i + 1 >= len(d) else "NOT FILLED",
-                        net_pct=round(t["ret"] * 100, 2) if t else None))
+        res.append(dict(
+            date=r.date.date(), code=r.sym, setup=r.strat, verdict=r.verdict,
+            status=t["how"] if t else "WAITING" if i + 1 >= len(d) else "NOT FILLED",
+            net_pct=round(t["ret"] * 100, 2) if t else None,
+        ))
     st.write("Every signal is logged and scored on later prices. This record builds up from today.")
     st.dataframe(pd.DataFrame(res), hide_index=True)
     st.download_button("Save my record", log.to_csv(index=False), "signals_log.csv")
