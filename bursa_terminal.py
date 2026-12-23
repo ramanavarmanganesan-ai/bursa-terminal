@@ -13,6 +13,19 @@ LOG = Path(__file__).with_name("signals_log.csv")
 RED = r"pn17|gn3|suspen|fraud|macc|probe|raid|default|winding|placement|rights issue|unusual market|\buma\b|net loss|lawsuit|freez"
 GOOD = r"contract|award|secures|profit (up|rise|jump)|dividend|acqui|partnership|buyback"
 
+LABELS = {
+    "0138.KL": "MyEG Services",
+    "1155.KL": "Maybank",
+    "5347.KL": "Tenaga Nasional",
+    "7113.KL": "Top Glove",
+    "5296.KL": "MR DIY",
+    "0166.KL": "Inari Amertron",
+    "7095.KL": "Pantech Group",
+    "7277.KL": "Dialog Group",
+    "5225.KL": "IHH Healthcare",
+    "6888.KL": "Axiata Group",
+}
+
 st.set_page_config("Bursa Terminal", layout="wide")
 
 st.markdown(
@@ -71,6 +84,21 @@ with st.expander("Terminal Parameters (Screener, Risk & Fees)", expanded=False):
 def fees(v):
     return (max(v * brok / 100, min_brok) + min(v * 0.0003, 1000)) * 1.08 + min(math.ceil(v / 1000), 1000)
 
+@st.cache_data(ttl=86400, show_spinner=False)
+def stock_label(sym, fallback_name=None):
+    if fallback_name and fallback_name != sym:
+        return f"{sym} — {fallback_name}"
+    if sym in LABELS:
+        return f"{sym} — {LABELS[sym]}"
+    try:
+        info = yf.Ticker(sym).info or {}
+        nm = info.get("shortName") or info.get("longName")
+        if nm:
+            return f"{sym} — {nm}"
+    except Exception:
+        pass
+    return sym
+
 @st.cache_data(ttl=3600, show_spinner="Finding stocks below RM1...")
 def universe(lo):
     Q = yf.EquityQuery
@@ -81,7 +109,7 @@ def universe(lo):
         rows = yf.screen(q, offset=off, size=250).get("quotes", [])
         for r in rows:
             if re.fullmatch(r"\d{4}\.KL", r["symbol"]):  # ordinary shares, no warrants
-                out[r["symbol"]] = r.get("longName") or r.get("shortName") or r["symbol"]
+                out[r["symbol"]] = r.get("longName") or r.get("shortName") or LABELS.get(r["symbol"], r["symbol"])
         if len(rows) < 250:
             break
     return out
@@ -108,10 +136,10 @@ def prices(syms):
 def fetch_single(sym):
     tk = yf.Ticker(sym)
     d = tk.history(period="2y", auto_adjust=False).dropna()
-    name = sym
+    name = LABELS.get(sym, sym)
     try:
         info = tk.info or {}
-        name = info.get("longName") or info.get("shortName") or sym
+        name = info.get("longName") or info.get("shortName") or name
     except Exception:
         pass
     return d, name
@@ -255,8 +283,10 @@ except Exception as ex:
     st.warning(f"Stock screener failed: {ex}")
     names = {}
 watch = Path(__file__).with_name("watchlist.txt")
-if not names and watch.exists():
-    names = {x.strip(): x.strip() for x in watch.read_text().splitlines() if x.strip()}
+watch_list = [x.strip() for x in watch.read_text().splitlines() if x.strip()] if watch.exists() else []
+if not names:
+    seed_codes = watch_list or list(LABELS.keys())
+    names = {x: LABELS.get(x, x) for x in seed_codes}
 if not names:
     st.error("No stocks loaded. Add watchlist.txt with codes such as 0138.KL, one per line, then refresh.")
     st.stop()
@@ -310,10 +340,10 @@ new_rows = pd.DataFrame([
 log = pd.concat([log, new_rows]).drop_duplicates(["date", "sym", "strat"])
 log.to_csv(LOG, index=False)
 
-watch_list = sorted([x.strip() for x in watch.read_text().splitlines() if x.strip()]) if watch.exists() else []
 categories = {
     "Screened Sub-RM1 (Live)": sorted(names.keys()),
-    "Watchlist (watchlist.txt)": watch_list if watch_list else sorted(names.keys()),
+    "Watchlist (watchlist.txt)": sorted(watch_list) if watch_list else sorted(names.keys()),
+    "Curated Starter List": sorted(LABELS.keys()),
     "Logged Signals": sorted(set(log["sym"].dropna())) if not log.empty else sorted(names.keys()),
 }
 
@@ -324,7 +354,11 @@ with t0:
     col_cat, col_stock, col_custom = st.columns([2, 3, 2])
     cat = col_cat.selectbox("Category", list(categories.keys()))
     pool = categories[cat] or sorted(names.keys())
-    picked = col_stock.selectbox("Select stock", pool, format_func=lambda x: f"{x} — {names.get(x, x)}")
+    picked = col_stock.selectbox(
+        "Select stock",
+        pool,
+        format_func=lambda x: stock_label(x, names.get(x)),
+    )
     custom_raw = col_custom.text_input("Optional: type 4-digit code", placeholder="e.g. 5347").strip().upper()
     sym_in = (f"{custom_raw}.KL" if re.fullmatch(r"\d{4}", custom_raw) else custom_raw) if custom_raw else picked
 
@@ -443,7 +477,7 @@ with t1:
     else:
         df = pd.DataFrame(picks).sort_values(["verdict", "volume_x"], ascending=[True, False])
         st.dataframe(df, hide_index=True)
-        code = st.selectbox("Stock to plan", df.code.unique(), format_func=lambda x: f"{x} {names[x]}")
+        code = st.selectbox("Stock to plan", df.code.unique(), format_func=lambda x: stock_label(x, names.get(x)))
         p = df[df.code == code].iloc[0]
         if p.verdict != "BUY":
             st.warning(f"Not a buy: {p.why}")
