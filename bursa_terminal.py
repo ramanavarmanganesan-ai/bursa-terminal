@@ -11,11 +11,11 @@ import feedparser
 T = 0.005  # Bursa tick size below RM1 (used by original screener/backtest)
 LOG = Path(__file__).with_name("signals_log.csv")
 PORT = Path(__file__).with_name("portfolio_log.csv")
-RED = r"pn17|gn3|suspen|fraud|macc|probe|raid|default|winding|placement|rights issue|unusual market|\buma\b|net loss|lawsuit|freez"
+RED = r"pn17|gn3|suspen|fraud|macc|probe|raid|default|winding|placement|rights issue|unusual market|tax bill|\bsuit\b|covenant|sukuk default|miss\w* .{0,30}payment|auditor.{0,15}resign|\buma\b|net loss|lawsuit|freez"
 GOOD = r"contract|award|secures|profit (up|rise|jump)|dividend|acqui|partnership|buyback"
 
 LABELS = {
-    "0138.KL": "MyEG Services",
+    "0138.KL": "Zetrix AI",
     "1155.KL": "Maybank",
     "5347.KL": "Tenaga Nasional",
     "7113.KL": "Top Glove",
@@ -596,7 +596,10 @@ def review(r):
     c, px = d.Close, float(d.Close.iat[-1])
     since = d[d.index.date > pd.to_datetime(r.entry_date).date()]
     q, e, sl, tp = int(r.lots) * 100, float(r.entry_px), float(r.sl_px), float(r.tp_px)
-    clean = re.sub(r"\b(Berhad|Bhd)\b\.?", "", str(r.name)).strip()
+    nm = LABELS.get(r.sym) or str(r.name)
+    if nm == r.sym:
+        nm = fetch_single(r.sym)[1]
+    clean = re.sub(r"\b(Berhad|Bhd)\b\.?", "", nm).strip()
     red = any(tag(x) == "RED" for x, _ in news(f'"{clean}" Malaysia'))
     rsi_g = c.diff()
     rsi_v = 100 - 100 / (1 + rsi_g.clip(lower=0).ewm(alpha=1/14).mean().iat[-1] / (-rsi_g.clip(upper=0)).ewm(alpha=1/14).mean().iat[-1])
@@ -607,7 +610,29 @@ def review(r):
             hit = "STOP" if x.Low <= sl else "TARGET"
             action, left, why = f"{hit} TOUCHED", 0, [f"on {day:%d %b}, confirm with broker"]
             break
-    return dict(code=r.sym, action=action, lots=int(r.lots), entry=e, last=round(px, 3), stop=sl, target=tp,
+    tk = bursa_tick(px)
+    be = up_t(e, bursa_tick(e))
+    while be * q - fees(be * q) < e * q + fees(e * q):
+        be = round(be + bursa_tick(be), 3)
+    stop = sl
+    if len(since) and since.Close.max() >= e + (e - sl):  # up 1R: trail, never lower
+        trail = (since.Close.cummax() - sm * analyse(d)[0].reindex(since.index)).max()
+        stop = down_t(max(sl, be, trail), tk)
+    if red:
+        call = "SELL: red-flag news"
+    elif action == "STOP TOUCHED" or px <= stop:
+        call = "SELL: stop reached"
+    elif action == "TARGET TOUCHED" or px >= tp:
+        call = "SELL: target reached"
+    elif len(since) >= hold:
+        call = "SELL: time limit"
+    elif stop > sl:
+        call = f"HOLD: raise stop to {stop:.3f}"
+    else:
+        call = "HOLD"
+    if action == "REVIEW / CUT":
+        why = why + ["trend is weak"]
+    return dict(code=r.sym, action=call, sell_at=stop, break_even=be, tick_pct=round(tk / px * 100, 1), lots=int(r.lots), entry=e, last=round(px, 3), stop=sl, target=tp,
                 open_pnl=round(px*q - fees(px*q) - e*q - fees(e*q), 2), risk_to_stop=round(max(px-sl, 0)*q, 2),
                 value=round(px*q, 2), sessions=len(since), days_left=left, notes=", ".join(why))
 
@@ -618,7 +643,23 @@ closed = port[port.status == "CLOSED"].copy()
 closed["pnl_rm"] = pd.to_numeric(closed.pnl_rm, errors="coerce")
 done = closed.dropna(subset=["pnl_rm"]).sort_values("exit_date")
 
+def show_calls():
+    for x in book.to_dict("records"):
+        if x["action"] == "NO DATA":
+            st.warning(f"{x['code']}: no price data, check it with your broker.")
+            continue
+        box = st.error if x["action"].startswith("SELL") else st.warning if "raise" in x["action"] else st.success
+        text = (f"**{x['code']}: {x['action']}**. Last {x['last']:.3f}. Sell at or below {x['sell_at']:.3f}, "
+                f"take profit at {x['target']:.3f}, break-even {x['break_even']:.3f}. {x['notes']}")
+        if x["tick_pct"] > 3:
+            text += f". One price step is {x['tick_pct']:.0f}%, so a stop may not fill"
+        box(text)
+
 with t_desk:
+    for x in book.to_dict("records"):
+        if x["action"].startswith("SELL"):
+            st.toast(f"{x['code']}: {x['action']}")
+    show_calls()
     total = lambda col: book[col].sum() if col in book else 0
     k = st.columns(5)
     k[0].metric("Buy signals", sum(p["verdict"] == "BUY" for p in picks))
@@ -640,6 +681,7 @@ with t_desk:
 
 with t_pos:
     st.subheader("Open positions")
+    show_calls()
     st.dataframe(book, hide_index=True, use_container_width=True)
     if len(opened):
         with st.form("close"):
