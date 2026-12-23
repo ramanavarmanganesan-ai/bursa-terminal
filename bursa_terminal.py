@@ -182,7 +182,9 @@ m = macro()
 score = sum(m[k][2] for k in ("FBM KLCI", "S&P 500", "Hang Seng") if k in m)
 score += ("VIX" in m and m["VIX"][0] < 20) + ("USD/MYR" in m and not m["USD/MYR"][2])
 mood = "Risk-on" if score >= 4 else "Neutral" if score >= 2 else "Risk-off"
-{"Risk-on": st.success, "Neutral": st.warning, "Risk-off": st.error}[mood](f"Market mood: {mood} ({score}/5 — based on 50-day MA, VIX < 20, USD/MYR < 50-day MA)")
+{"Risk-on": st.success, "Neutral": st.warning, "Risk-off": st.error}[mood](
+    f"Market mood: {mood} ({score}/5 — based on 50-day MA, VIX < 20, USD/MYR < 50-day MA)"
+)
 for col, (n, (p, ch, _)) in zip(st.columns(max(len(m), 1)), m.items()):
     col.metric(n, f"{p:,.2f}", f"{ch:+.2f}%")
 
@@ -242,15 +244,28 @@ new_rows = pd.DataFrame([dict(date=end, sym=p["code"], strat=p["setup"], verdict
 log = pd.concat([log, new_rows]).drop_duplicates(["date", "sym", "strat"])
 log.to_csv(LOG, index=False)
 
+# Dropdown categories so you never have to memorize codes
+watch_list = sorted([x.strip() for x in watch.read_text().splitlines() if x.strip()]) if watch.exists() else []
+categories = {
+    "Screened Sub-RM1 (Live)": sorted(names.keys()),
+    "Watchlist (watchlist.txt)": watch_list if watch_list else sorted(names.keys()),
+    "Logged Signals": sorted(set(log["sym"].dropna())) if not log.empty else sorted(names.keys()),
+}
+
 t0, t1, t2, t3, t4 = st.tabs(["Stock Analyzer (Sifu)", "Today's picks", "Backtest", "Forward test", "Market news"])
 
 with t0:
-    st.caption("Analyze any Bursa Malaysia stock — even when no screener setup triggers today.")
-    c_in, c_btn = st.columns([3, 1])
-    raw_code = c_in.text_input("Enter Bursa code (e.g. 1155, 5347.KL, 7113.KL, 0138.KL)", value="1155.KL").strip().upper()
-    sym_in = f"{raw_code}.KL" if re.fullmatch(r"\d{4}", raw_code) else raw_code
-    if c_btn.button("Quick pick: 5347.KL"):
-        sym_in = "5347.KL"
+    st.caption("Pick from a category dropdown or type any 4-digit code. Entry, SL, and TP stay locked until safety gates pass.")
+    col_cat, col_stock, col_custom = st.columns([2, 3, 2])
+    cat = col_cat.selectbox("Category", list(categories.keys()))
+    pool = categories[cat] or sorted(names.keys())
+    picked = col_stock.selectbox(
+        "Select stock",
+        pool,
+        format_func=lambda x: f"{x} — {names.get(x, x)}",
+    )
+    custom_raw = col_custom.text_input("Optional: type 4-digit code", placeholder="e.g. 5347").strip().upper()
+    sym_in = (f"{custom_raw}.KL" if re.fullmatch(r"\d{4}", custom_raw) else custom_raw) if custom_raw else picked
 
     if sym_in in data and sym_in in names:
         sd, sname = data[sym_in], names[sym_in]
@@ -262,7 +277,7 @@ with t0:
             st.error(f"Could not fetch {sym_in}: {ex}")
 
     if sd.empty or len(sd) < 60:
-        st.warning(f"Not enough price history for `{sym_in}`. Make sure it's a valid Bursa `.KL` code (e.g. `1155.KL`).")
+        st.warning(f"Not enough price history for `{sym_in}`. Choose another counter or check the Bursa `.KL` code.")
     else:
         h, l, c, v = sd.High, sd.Low, sd.Close, sd.Volume
         e20 = c.ewm(span=20).mean()
@@ -284,7 +299,27 @@ with t0:
         lo52 = float(l.tail(252).min())
         val_med = float((c * v).rolling(20).median().iat[-1])
 
-        st.subheader(f"{sname} ({sym_in})")
+        clean_name = re.sub(r"\b(Berhad|Bhd)\b\.?", "", sname).strip()
+        stock_news = news(f'"{clean_name}" Malaysia')
+        red_hit = any(tag(x) == "RED" for x, _ in stock_news)
+        good_hit = any(tag(x) == "GOOD" for x, _ in stock_news)
+
+        trend_ok = (e20_v > e50_v) and (px > e50_v)
+        liq_ok = val_med >= min_val
+        rsi_ok = 40 <= rsi_v <= 70
+        news_ok = not red_hit
+        macro_ok = mood != "Risk-off"
+        all_clear = trend_ok and liq_ok and rsi_ok and news_ok and macro_ok
+
+        # Decision Hero Banner
+        if red_hit:
+            st.error(f"🛑 SIFU VERDICT: BLOCKED — Red-flag news detected for {sname} ({sym_in}). Entry, SL, and TP are locked.")
+        elif all_clear:
+            st.success(f"✅ SIFU VERDICT: READY — {sname} ({sym_in}) passes trend, liquidity, RSI, news, and macro gates.")
+        else:
+            st.warning(f"⚠️ SIFU VERDICT: HOLD / WATCH — {sname} ({sym_in}) has unpassed safety gate(s). Review before acting.")
+
+        # Top KPI strip
         k1, k2, k3, k4, k5 = st.columns(5)
         k1.metric("Last close", f"RM {px:.3f}", f"{chg_pct:+.2f}%")
         k2.metric("Trend (EMA20/50)", "Uptrend" if e20_v > e50_v else "Downtrend", f"{((e20_v/e50_v)-1)*100:+.1f}%")
@@ -292,53 +327,57 @@ with t0:
         k4.metric("Volume vs 20d", f"{vr_v:.2f}x", "High" if vr_v >= 1.5 else "Normal")
         k5.metric("52W Range", f"{lo52:.3f} - {hi52:.3f}", f"{((px/hi52)-1)*100:+.1f}% from high")
 
-        # Sifu Checklist
-        clean_name = re.sub(r"\b(Berhad|Bhd)\b\.?", "", sname).strip()
-        stock_news = news(f'"{clean_name}" Malaysia')
-        red_hit = any(tag(x) == "RED" for x, _ in stock_news)
-        good_hit = any(tag(x) == "GOOD" for x, _ in stock_news)
+        # 2-column layout: Chart left, Gatekeeper & News right
+        left, right = st.columns([3, 2])
+        with left:
+            st.markdown("#### Price & Moving Averages (120 sessions)")
+            st.line_chart(pd.DataFrame({"Close": c.tail(120), "EMA20": e20.tail(120), "EMA50": e50.tail(120)}))
+            if re.fullmatch(r"\d{4}\.KL", sym_in):
+                st.markdown(f"[Open {sym_in} on KLSE Screener](https://www.klsescreener.com/v2/stocks/view/{sym_in[:4]})")
 
-        checks = [
-            ("Trend alignment", e20_v > e50_v and px > e50_v, "Price & EMA20 are above EMA50" if (e20_v > e50_v and px > e50_v) else "Below EMA50 or EMA20 < EMA50 (weak trend)"),
-            ("Liquidity (20d median value)", val_med >= min_val, f"RM {val_med:,.0f}/day (min RM {min_val:,.0f})"),
-            ("Momentum / RSI", 40 <= rsi_v <= 70, f"RSI {rsi_v:.1f} ({'healthy' if 40 <= rsi_v <= 70 else 'extended/weak'})"),
-            ("News risk", not red_hit, "RED flag headline detected!" if red_hit else ("Positive catalyst headline found" if good_hit else "No red-flag headlines in past 14d")),
-            ("Macro backdrop", mood != "Risk-off", f"Market mood is {mood} ({score}/5)"),
-        ]
-        st.markdown("#### Sifu Checklist")
-        for label, ok, detail in checks:
-            st.markdown(f"{'✅' if ok else '⚠️'} **{label}:** {detail}")
+        with right:
+            st.markdown("#### Gatekeeper Checklist")
+            checks = [
+                ("Trend alignment", trend_ok, "Price & EMA20 above EMA50" if trend_ok else "Weak trend (below EMA50 or EMA20 < EMA50)"),
+                ("Liquidity (20d med value)", liq_ok, f"RM {val_med:,.0f}/day (min RM {min_val:,.0f})"),
+                ("Momentum / RSI", rsi_ok, f"RSI {rsi_v:.1f} ({'healthy 40-70' if rsi_ok else 'extended/weak'})"),
+                ("News risk (14d)", news_ok, "RED flag headline found!" if red_hit else ("Positive catalyst found" if good_hit else "No red-flag headlines")),
+                ("Macro backdrop", macro_ok, f"Market mood: {mood} ({score}/5)"),
+            ]
+            for label, ok, detail in checks:
+                st.markdown(f"{'✅' if ok else '❌'} **{label}:** {detail}")
+            st.markdown("#### Recent News")
+            show_news(stock_news)
 
-        # Chart (last 120 sessions)
-        chart_df = pd.DataFrame({"Close": c.tail(120), "EMA20": e20.tail(120), "EMA50": e50.tail(120)})
-        st.line_chart(chart_df)
-
-        # Trade & Lot Planner using proper Bursa tick size
+        # Strictly gated Entry / SL / TP & Lot Planner
+        st.divider()
         st.markdown(f"#### Trade & Lot Planner (tick size RM {tick:.3f})")
-        entry = up_t(px + tick, tick)
-        sl = down_t(min(entry - sm * atr_v, entry - 2 * tick), tick)
-        sl = max(tick, sl)
-        tp = up_t(entry + rr * (entry - sl), tick)
-        per_share_risk = max(tick, entry - sl + tick)
-        fit = max(1, int(risk_rm // (per_share_risk * 100)))
-        lots = st.number_input(f"Lots (100 shares each) for {sym_in}. Max loss RM {risk_rm} allows ~{fit}", 1, 100000, fit, key="sifu_lots")
-        q = lots * 100
-        cost = entry * q + fees(entry * q)
-        p1, p2, p3, p4 = st.columns(4)
-        p1.metric("Planned Entry", f"RM {entry:.3f}", f"SL {sl:.3f} | TP {tp:.3f}")
-        p2.metric("Capital needed", f"RM {cost:,.2f}")
-        p3.metric("Net profit @ TP", f"RM {tp * q - fees(tp * q) - cost:,.2f}")
-        p4.metric("Net loss @ SL", f"RM {cost - ((sl - tick) * q - fees((sl - tick) * q)):,.2f}")
-
-        st.markdown("#### Recent News & Announcements")
-        show_news(stock_news)
-        if re.fullmatch(r"\d{4}\.KL", sym_in):
-            st.markdown(f"[Open {sym_in} on KLSE Screener](https://www.klsescreener.com/v2/stocks/view/{sym_in[:4]})")
+        allow_plan = st.checkbox(
+            "Unlock Entry, SL, TP & Lot Planner (auto-enabled only when all gates pass)",
+            value=all_clear,
+            key=f"unlock_{sym_in}",
+        )
+        if not allow_plan:
+            st.info("Entry, SL, TP, and lot sizing are **locked** because one or more safety gates did not pass. Check the box above only if you want to simulate manually.")
+        else:
+            entry = up_t(px + tick, tick)
+            sl = max(tick, down_t(min(entry - sm * atr_v, entry - 2 * tick), tick))
+            tp = up_t(entry + rr * (entry - sl), tick)
+            per_share_risk = max(tick, entry - sl + tick)
+            fit = max(1, int(risk_rm // (per_share_risk * 100)))
+            lots = st.number_input(f"Lots (100 shares each) for {sym_in}. Max loss RM {risk_rm} allows ~{fit}", 1, 100000, fit, key=f"lots_{sym_in}")
+            q = lots * 100
+            cost = entry * q + fees(entry * q)
+            p1, p2, p3, p4 = st.columns(4)
+            p1.metric("Planned Entry", f"RM {entry:.3f}", f"SL {sl:.3f} | TP {tp:.3f}")
+            p2.metric("Capital needed", f"RM {cost:,.2f}")
+            p3.metric("Net profit @ TP", f"RM {tp * q - fees(tp * q) - cost:,.2f}")
+            p4.metric("Net loss @ SL", f"RM {cost - ((sl - tick) * q - fees((sl - tick) * q)):,.2f}")
 
 with t1:
     st.caption(f"Based on candles up to {end:%d %b %Y}. Orders are for the next trading session.")
     if not picks:
-        st.info("No setup today. Holding cash is a valid result. Use the **Stock Analyzer (Sifu)** tab to inspect any stock manually.")
+        st.info("No setup today. Holding cash is a valid result. Use the **Stock Analyzer (Sifu)** tab to pick from a category dropdown.")
     else:
         df = pd.DataFrame(picks).sort_values(["verdict", "volume_x"], ascending=[True, False])
         st.dataframe(df, hide_index=True)
