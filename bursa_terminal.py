@@ -3,13 +3,29 @@ from pathlib import Path
 from urllib.parse import quote
 import numpy as np, pandas as pd, streamlit as st, yfinance as yf, feedparser
 
-T = 0.005  # Bursa tick size below RM1
+T = 0.005  # Bursa tick size below RM1 (used by original screener/backtest)
 LOG = Path(__file__).with_name("signals_log.csv")
 RED = r"pn17|gn3|suspen|fraud|macc|probe|raid|default|winding|placement|rights issue|unusual market|\buma\b|net loss|lawsuit|freez"
 GOOD = r"contract|award|secures|profit (up|rise|jump)|dividend|acqui|partnership|buyback"
 st.set_page_config("Bursa Terminal", layout="wide")
+
 down = lambda p: round(math.floor(p / T + 1e-9) * T, 3)
 up = lambda p: round(math.ceil(p / T - 1e-9) * T, 3)
+
+def bursa_tick(p):
+    if p < 1.0:
+        return 0.005
+    if p < 10.0:
+        return 0.01
+    if p < 100.0:
+        return 0.02
+    return 0.10
+
+def down_t(p, tick):
+    return round(math.floor(p / tick + 1e-9) * tick, 3)
+
+def up_t(p, tick):
+    return round(math.ceil(p / tick - 1e-9) * tick, 3)
 
 s = st.sidebar
 if s.button("Refresh data", type="primary"):
@@ -48,14 +64,29 @@ def prices(syms):
     now = pd.Timestamp.now(tz="Asia/Kuala_Lumpur")
     out = {}
     for x in syms:
-        if x not in raw.columns.get_level_values(0):
-            continue
-        d = raw[x].dropna()
+        if isinstance(raw.columns, pd.MultiIndex):
+            if x not in raw.columns.get_level_values(0):
+                continue
+            d = raw[x].dropna()
+        else:
+            d = raw.dropna()
         if now.hour * 60 + now.minute < 1035:  # ignore today's unfinished candle before 5.15pm
             d = d[d.index.date < now.date()]
         if len(d) > 60:
             out[x] = d
     return out
+
+@st.cache_data(ttl=900, show_spinner="Fetching stock history...")
+def fetch_single(sym):
+    tk = yf.Ticker(sym)
+    d = tk.history(period="2y", auto_adjust=False).dropna()
+    name = sym
+    try:
+        info = tk.info or {}
+        name = info.get("longName") or info.get("shortName") or sym
+    except Exception:
+        pass
+    return d, name
 
 def analyse(d):
     h, l, c, v = d.High, d.Low, d.Close, d.Volume
@@ -151,7 +182,7 @@ m = macro()
 score = sum(m[k][2] for k in ("FBM KLCI", "S&P 500", "Hang Seng") if k in m)
 score += ("VIX" in m and m["VIX"][0] < 20) + ("USD/MYR" in m and not m["USD/MYR"][2])
 mood = "Risk-on" if score >= 4 else "Neutral" if score >= 2 else "Risk-off"
-{"Risk-on": st.success, "Neutral": st.warning, "Risk-off": st.error}[mood](f"Market mood: {mood} ({score}/5)")
+{"Risk-on": st.success, "Neutral": st.warning, "Risk-off": st.error}[mood](f"Market mood: {mood} ({score}/5 — based on 50-day MA, VIX < 20, USD/MYR < 50-day MA)")
 for col, (n, (p, ch, _)) in zip(st.columns(max(len(m), 1)), m.items()):
     col.metric(n, f"{p:,.2f}", f"{ch:+.2f}%")
 
@@ -211,11 +242,103 @@ new_rows = pd.DataFrame([dict(date=end, sym=p["code"], strat=p["setup"], verdict
 log = pd.concat([log, new_rows]).drop_duplicates(["date", "sym", "strat"])
 log.to_csv(LOG, index=False)
 
-t1, t2, t3, t4 = st.tabs(["Today's picks", "Backtest", "Forward test", "Market news"])
+t0, t1, t2, t3, t4 = st.tabs(["Stock Analyzer (Sifu)", "Today's picks", "Backtest", "Forward test", "Market news"])
+
+with t0:
+    st.caption("Analyze any Bursa Malaysia stock — even when no screener setup triggers today.")
+    c_in, c_btn = st.columns([3, 1])
+    raw_code = c_in.text_input("Enter Bursa code (e.g. 1155, 5347.KL, 7113.KL, 0138.KL)", value="1155.KL").strip().upper()
+    sym_in = f"{raw_code}.KL" if re.fullmatch(r"\d{4}", raw_code) else raw_code
+    if c_btn.button("Quick pick: 5347.KL"):
+        sym_in = "5347.KL"
+
+    if sym_in in data and sym_in in names:
+        sd, sname = data[sym_in], names[sym_in]
+    else:
+        try:
+            sd, sname = fetch_single(sym_in)
+        except Exception as ex:
+            sd, sname = pd.DataFrame(), sym_in
+            st.error(f"Could not fetch {sym_in}: {ex}")
+
+    if sd.empty or len(sd) < 60:
+        st.warning(f"Not enough price history for `{sym_in}`. Make sure it's a valid Bursa `.KL` code (e.g. `1155.KL`).")
+    else:
+        h, l, c, v = sd.High, sd.Low, sd.Close, sd.Volume
+        e20 = c.ewm(span=20).mean()
+        e50 = c.ewm(span=50).mean()
+        atr_s = pd.concat([h - l, (h - c.shift()).abs(), (l - c.shift()).abs()], axis=1).max(axis=1).rolling(14).mean()
+        g = c.diff()
+        rsi_s = 100 - 100 / (1 + g.clip(lower=0).ewm(alpha=1/14).mean() / (-g.clip(upper=0)).ewm(alpha=1/14).mean())
+        vr_s = v / v.shift().rolling(20).mean()
+
+        px = float(c.iat[-1])
+        prev_px = float(c.iat[-2])
+        chg_pct = (px / prev_px - 1) * 100
+        tick = bursa_tick(px)
+        e20_v, e50_v = float(e20.iat[-1]), float(e50.iat[-1])
+        atr_v = float(atr_s.iat[-1]) if pd.notna(atr_s.iat[-1]) else tick * 2
+        rsi_v = float(rsi_s.iat[-1]) if pd.notna(rsi_s.iat[-1]) else 50.0
+        vr_v = float(vr_s.iat[-1]) if pd.notna(vr_s.iat[-1]) else 1.0
+        hi52 = float(h.tail(252).max())
+        lo52 = float(l.tail(252).min())
+        val_med = float((c * v).rolling(20).median().iat[-1])
+
+        st.subheader(f"{sname} ({sym_in})")
+        k1, k2, k3, k4, k5 = st.columns(5)
+        k1.metric("Last close", f"RM {px:.3f}", f"{chg_pct:+.2f}%")
+        k2.metric("Trend (EMA20/50)", "Uptrend" if e20_v > e50_v else "Downtrend", f"{((e20_v/e50_v)-1)*100:+.1f}%")
+        k3.metric("RSI (14)", f"{rsi_v:.1f}", "Overbought" if rsi_v >= 70 else "Oversold" if rsi_v <= 30 else "Normal")
+        k4.metric("Volume vs 20d", f"{vr_v:.2f}x", "High" if vr_v >= 1.5 else "Normal")
+        k5.metric("52W Range", f"{lo52:.3f} - {hi52:.3f}", f"{((px/hi52)-1)*100:+.1f}% from high")
+
+        # Sifu Checklist
+        clean_name = re.sub(r"\b(Berhad|Bhd)\b\.?", "", sname).strip()
+        stock_news = news(f'"{clean_name}" Malaysia')
+        red_hit = any(tag(x) == "RED" for x, _ in stock_news)
+        good_hit = any(tag(x) == "GOOD" for x, _ in stock_news)
+
+        checks = [
+            ("Trend alignment", e20_v > e50_v and px > e50_v, "Price & EMA20 are above EMA50" if (e20_v > e50_v and px > e50_v) else "Below EMA50 or EMA20 < EMA50 (weak trend)"),
+            ("Liquidity (20d median value)", val_med >= min_val, f"RM {val_med:,.0f}/day (min RM {min_val:,.0f})"),
+            ("Momentum / RSI", 40 <= rsi_v <= 70, f"RSI {rsi_v:.1f} ({'healthy' if 40 <= rsi_v <= 70 else 'extended/weak'})"),
+            ("News risk", not red_hit, "RED flag headline detected!" if red_hit else ("Positive catalyst headline found" if good_hit else "No red-flag headlines in past 14d")),
+            ("Macro backdrop", mood != "Risk-off", f"Market mood is {mood} ({score}/5)"),
+        ]
+        st.markdown("#### Sifu Checklist")
+        for label, ok, detail in checks:
+            st.markdown(f"{'✅' if ok else '⚠️'} **{label}:** {detail}")
+
+        # Chart (last 120 sessions)
+        chart_df = pd.DataFrame({"Close": c.tail(120), "EMA20": e20.tail(120), "EMA50": e50.tail(120)})
+        st.line_chart(chart_df)
+
+        # Trade & Lot Planner using proper Bursa tick size
+        st.markdown(f"#### Trade & Lot Planner (tick size RM {tick:.3f})")
+        entry = up_t(px + tick, tick)
+        sl = down_t(min(entry - sm * atr_v, entry - 2 * tick), tick)
+        sl = max(tick, sl)
+        tp = up_t(entry + rr * (entry - sl), tick)
+        per_share_risk = max(tick, entry - sl + tick)
+        fit = max(1, int(risk_rm // (per_share_risk * 100)))
+        lots = st.number_input(f"Lots (100 shares each) for {sym_in}. Max loss RM {risk_rm} allows ~{fit}", 1, 100000, fit, key="sifu_lots")
+        q = lots * 100
+        cost = entry * q + fees(entry * q)
+        p1, p2, p3, p4 = st.columns(4)
+        p1.metric("Planned Entry", f"RM {entry:.3f}", f"SL {sl:.3f} | TP {tp:.3f}")
+        p2.metric("Capital needed", f"RM {cost:,.2f}")
+        p3.metric("Net profit @ TP", f"RM {tp * q - fees(tp * q) - cost:,.2f}")
+        p4.metric("Net loss @ SL", f"RM {cost - ((sl - tick) * q - fees((sl - tick) * q)):,.2f}")
+
+        st.markdown("#### Recent News & Announcements")
+        show_news(stock_news)
+        if re.fullmatch(r"\d{4}\.KL", sym_in):
+            st.markdown(f"[Open {sym_in} on KLSE Screener](https://www.klsescreener.com/v2/stocks/view/{sym_in[:4]})")
+
 with t1:
     st.caption(f"Based on candles up to {end:%d %b %Y}. Orders are for the next trading session.")
     if not picks:
-        st.info("No setup today. Holding cash is a valid result.")
+        st.info("No setup today. Holding cash is a valid result. Use the **Stock Analyzer (Sifu)** tab to inspect any stock manually.")
     else:
         df = pd.DataFrame(picks).sort_values(["verdict", "volume_x"], ascending=[True, False])
         st.dataframe(df, hide_index=True)
@@ -235,12 +358,14 @@ with t1:
         st.line_chart(data[code].Close.tail(120))
         show_news(news(f'"{re.sub(r"(Berhad|Bhd)", "", names[code]).strip()}" Malaysia'))
         st.markdown(f"[Chart and announcements](https://www.klsescreener.com/v2/stocks/view/{code[:4]})")
+
 with t2:
     for name, ok in passed.items():
         t = bt[bt.strat == name]
         st.subheader(f"{name}: {'passes' if ok else 'fails'}")
         st.table(pd.DataFrame([stats(t[t.date < cut]), stats(t[t.date >= cut])],
                               index=["Older years", "Last 18 months"]))
+
 with t3:
     res = []
     for r in log.itertuples():
@@ -261,6 +386,7 @@ with t3:
         pd.concat([old_log, log]).drop_duplicates(["date", "sym", "strat"]).to_csv(LOG, index=False)
         st.cache_data.clear()
         st.rerun()
+
 with t4:
     for heading, q in (("Malaysia", "Bursa Malaysia OR Bank Negara OPR OR Malaysia economy"),
                        ("Global", "global markets OR US Federal Reserve OR tariffs OR oil prices")):
