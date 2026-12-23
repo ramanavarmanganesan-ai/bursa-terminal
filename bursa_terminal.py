@@ -10,6 +10,7 @@ import feedparser
 
 T = 0.005  # Bursa tick size below RM1 (used by original screener/backtest)
 LOG = Path(__file__).with_name("signals_log.csv")
+PORT = Path(__file__).with_name("portfolio_log.csv")
 RED = r"pn17|gn3|suspen|fraud|macc|probe|raid|default|winding|placement|rights issue|unusual market|\buma\b|net loss|lawsuit|freez"
 GOOD = r"contract|award|secures|profit (up|rise|jump)|dividend|acqui|partnership|buyback"
 
@@ -73,13 +74,13 @@ with st.expander("Terminal Parameters (Screener, Risk & Fees)", expanded=False):
     min_val = r1[1].number_input("Min daily value traded (RM)", 50000, 10000000, 300000, 50000)
     sm = r1[2].slider("Stop loss (x ATR)", 1.0, 3.0, 1.5, 0.1)
     rr = r1[3].slider("Reward : risk", 1.0, 4.0, 2.0, 0.5)
-    hold = r1[4].slider("Max holding days", 3, 30, 10)
+    hold = r1[4].slider("Hard max holding days", 3, 30, 10)
 
     r2 = st.columns(4)
     brok = r2[0].number_input("Brokerage %", 0.0, 1.0, 0.10, 0.01)
     min_brok = r2[1].number_input("Minimum brokerage (RM)", 0.0, 50.0, 8.0, 1.0)
     risk_rm = r2[2].number_input("Max loss per trade (RM)", 50, 100000, 200, 50)
-    pct_fee = (brok * 1.08 + 0.0324 + 0.1) / 100  # brokerage+SST, clearing+SST, stamp
+    pct_fee = (brok * 1.08 + 0.0324 + 0.1) / 100
 
 def fees(v):
     return (max(v * brok / 100, min_brok) + min(v * 0.0003, 1000)) * 1.08 + min(math.ceil(v / 1000), 1000)
@@ -108,7 +109,7 @@ def universe(lo):
     for off in range(0, 1500, 250):
         rows = yf.screen(q, offset=off, size=250).get("quotes", [])
         for r in rows:
-            if re.fullmatch(r"\d{4}\.KL", r["symbol"]):  # ordinary shares, no warrants
+            if re.fullmatch(r"\d{4}\.KL", r["symbol"]):
                 out[r["symbol"]] = r.get("longName") or r.get("shortName") or LABELS.get(r["symbol"], r["symbol"])
         if len(rows) < 250:
             break
@@ -126,7 +127,7 @@ def prices(syms):
             d = raw[x].dropna()
         else:
             d = raw.dropna()
-        if now.hour * 60 + now.minute < 1035:  # ignore today's unfinished candle before 5.15pm
+        if now.hour * 60 + now.minute < 1035:
             d = d[d.index.date < now.date()]
         if len(d) > 60:
             out[x] = d
@@ -267,6 +268,40 @@ def render_chart(close_s, ema20_s, ema50_s, levels=None):
         layers.append(rules)
     st.altair_chart(alt.layer(*layers).properties(height=320).interactive(), use_container_width=True)
 
+def position_advice(px, entry, sl, tp, e20_v, e50_v, rsi_v, days_held, max_hold, red_hit, atr_v):
+    reasons = []
+    if red_hit:
+        reasons.append("RED news")
+    if px <= sl:
+        return "EXIT NOW", max(0, max_hold - days_held), ["Breached stop loss"] + reasons
+    if px >= tp:
+        return "TAKE PROFIT", 0, ["Reached target"] + reasons
+    if days_held >= max_hold:
+        return "TIME EXIT", 0, [f"Hit {max_hold}d ceiling"] + reasons
+    if red_hit:
+        return "TRIM / EXIT", 1, reasons
+
+    trend_ok = (e20_v > e50_v) and (px >= e20_v * 0.99)
+    dist_to_tp = max(0.0, tp - px)
+    est_days = int(np.clip(math.ceil(dist_to_tp / max(atr_v * 0.5, 1e-6)), 1, max(1, max_hold - days_held)))
+
+    if rsi_v >= 72 and px > entry:
+        return "TRAIL / TRIM", min(2, est_days), ["Overbought RSI"]
+    if not trend_ok:
+        reasons.append("Lost EMA20/50 support")
+        return "REVIEW / CUT", min(2, max(1, max_hold - days_held)), reasons
+    return "HOLD", est_days, ["Trend intact"]
+
+port_cols = ["id", "entry_date", "sym", "name", "lots", "entry_px", "sl_px", "tp_px", "strat", "status"]
+if PORT.exists():
+    port = pd.read_csv(PORT)
+    for col in port_cols:
+        if col not in port.columns:
+            port[col] = None
+    port = port[port_cols]
+else:
+    port = pd.DataFrame(columns=port_cols)
+
 m = macro()
 score = sum(m[k][2] for k in ("FBM KLCI", "S&P 500", "Hang Seng") if k in m)
 score += ("VIX" in m and m["VIX"][0] < 20) + ("USD/MYR" in m and not m["USD/MYR"][2])
@@ -293,7 +328,8 @@ if not names:
 
 cols = ["date", "sym", "strat", "verdict", "sm", "rr", "hold"]
 log = pd.read_csv(LOG, parse_dates=["date"]) if LOG.exists() else pd.DataFrame(columns=cols)
-data = prices(tuple(sorted(set(names) | set(log.sym))))
+open_syms = set(port[port["status"] == "OPEN"]["sym"].dropna()) if not port.empty else set()
+data = prices(tuple(sorted(set(names) | set(log.sym) | open_syms)))
 if not data:
     st.error("No price data came back. Wait a few minutes, then press Refresh data.")
     st.stop()
@@ -347,18 +383,16 @@ categories = {
     "Logged Signals": sorted(set(log["sym"].dropna())) if not log.empty else sorted(names.keys()),
 }
 
-t0, t1, t2, t3, t4 = st.tabs(["Stock Analyzer (Sifu)", "Today's picks", "Backtest", "Forward test", "Market news"])
+t0, t_pos, t1, t2, t3, t4 = st.tabs([
+    "Stock Analyzer (Sifu)", "My Positions (Bought)", "Today's picks", "Backtest", "Forward test", "Market news"
+])
 
 with t0:
     st.caption("Pick from a category dropdown or enter any 4-digit code. Entry, SL, and TP stay locked until safety gates pass.")
     col_cat, col_stock, col_custom = st.columns([2, 3, 2])
     cat = col_cat.selectbox("Category", list(categories.keys()))
     pool = categories[cat] or sorted(names.keys())
-    picked = col_stock.selectbox(
-        "Select stock",
-        pool,
-        format_func=lambda x: stock_label(x, names.get(x)),
-    )
+    picked = col_stock.selectbox("Select stock", pool, format_func=lambda x: stock_label(x, names.get(x)))
     custom_raw = col_custom.text_input("Optional: type 4-digit code", placeholder="e.g. 5347").strip().upper()
     sym_in = (f"{custom_raw}.KL" if re.fullmatch(r"\d{4}", custom_raw) else custom_raw) if custom_raw else picked
 
@@ -471,23 +505,101 @@ with t0:
             entry_dt = pd.Timestamp.now(tz="Asia/Kuala_Lumpur").normalize()
             if entry_dt.weekday() >= 5:
                 entry_dt = entry_dt + pd.offsets.BDay(1)
-            exit_by_dt = entry_dt + pd.offsets.BDay(int(hold))
             settle_dt = entry_dt + pd.offsets.BDay(2)
-
-            win_days = bt[bt["how"] == "TP"]["days"] if not bt.empty else pd.Series(dtype=float)
-            med_tp_days = f"~{int(round(win_days.median()))}d" if len(win_days) >= 5 else "N/A"
+            est_runway = int(np.clip(math.ceil((tp - entry) / max(atr_v * 0.5, 1e-6)), 1, hold))
+            est_exit_dt = entry_dt + pd.offsets.BDay(est_runway)
 
             p1, p2, p3, p4, p5 = st.columns(5)
             p1.metric("Planned Entry", f"RM {entry:.3f}", f"SL {sl:.3f} | TP {tp:.3f}")
             p2.metric("Capital needed", f"RM {cost:,.2f}", f"Settle ~{settle_dt:%d %b}")
-            p3.metric("Net profit @ TP", f"RM {tp * q - fees(tp * q) - cost:,.2f}", f"Median TP: {med_tp_days}")
-            p4.metric("Net loss @ SL", f"RM {cost - ((sl - tick) * q - fees((sl - tick) * q)):,.2f}", f"Max hold: {hold}d")
-            p5.metric("Exit Deadline", f"{exit_by_dt:%d %b}", f"{hold} trading days")
+            p3.metric("Net profit @ TP", f"RM {tp * q - fees(tp * q) - cost:,.2f}", f"RR {rr:.1f}x")
+            p4.metric("Net loss @ SL", f"RM {cost - ((sl - tick) * q - fees((sl - tick) * q)):,.2f}", f"Cap {hold}d")
+            p5.metric("Est. Runway", f"~{est_runway}d", f"By {est_exit_dt:%d %b}")
 
-            st.caption(
-                f"Anti-FOMO Time Stop: Hold max **{hold} trading days** (exit by **{exit_by_dt:%a, %d %b %Y}** "
-                f"if neither TP nor SL triggers; Bursa cash settlement is typically T+2). Never move SL lower to avoid FOMO."
-            )
+            if st.button("Bought — Log to My Positions", type="primary", key=f"buy_{sym_in}"):
+                new_pos = pd.DataFrame([dict(
+                    id=f"{sym_in}_{pd.Timestamp.now().strftime('%Y%m%d%H%M%S')}",
+                    entry_date=pd.Timestamp.now(tz="Asia/Kuala_Lumpur").strftime("%Y-%m-%d"),
+                    sym=sym_in, name=sname, lots=int(lots), entry_px=entry, sl_px=sl, tp_px=tp,
+                    strat="Sifu Plan", status="OPEN",
+                )])
+                port = pd.concat([port, new_pos], ignore_index=True)
+                port.to_csv(PORT, index=False)
+                st.success(f"Logged {lots} lots of {sym_in} at RM {entry:.3f}.")
+                st.rerun()
+
+with t_pos:
+    st.caption("Tick Bought on any plan or add manually below. Re-checked daily on price, trend, ATR runway, and news.")
+    with st.expander("Add bought position manually"):
+        m1, m2, m3, m4, m5 = st.columns(5)
+        m_sym = m1.text_input("Code", value="0138.KL", key="m_sym").strip().upper()
+        m_date = m2.text_input("Entry date (YYYY-MM-DD)", value=end.strftime("%Y-%m-%d"), key="m_date")
+        m_lots = m3.number_input("Lots", 1, 100000, 10, key="m_lots")
+        m_entry = m4.number_input("Entry RM", 0.005, 500.0, 0.500, 0.005, format="%.3f", key="m_entry")
+        m_sl = m5.number_input("SL RM", 0.005, 500.0, 0.450, 0.005, format="%.3f", key="m_sl")
+        m_tp = st.number_input("TP RM", 0.005, 500.0, 0.600, 0.005, format="%.3f", key="m_tp")
+        if st.button("Save manual position"):
+            sym_m = f"{m_sym}.KL" if re.fullmatch(r"\d{4}", m_sym) else m_sym
+            new_pos = pd.DataFrame([dict(
+                id=f"{sym_m}_{pd.Timestamp.now().strftime('%Y%m%d%H%M%S')}",
+                entry_date=m_date, sym=sym_m, name=LABELS.get(sym_m, sym_m),
+                lots=int(m_lots), entry_px=float(m_entry), sl_px=float(m_sl), tp_px=float(m_tp),
+                strat="Manual", status="OPEN",
+            )])
+            port = pd.concat([port, new_pos], ignore_index=True)
+            port.to_csv(PORT, index=False)
+            st.rerun()
+
+    open_port = port[port["status"] == "OPEN"] if not port.empty else pd.DataFrame(columns=port_cols)
+    if open_port.empty:
+        st.info("No open bought positions yet. Use **Bought — Log to My Positions** in Stock Analyzer or add one above.")
+    else:
+        rows = []
+        now_my = pd.Timestamp.now(tz="Asia/Kuala_Lumpur").normalize()
+        for r in open_port.itertuples():
+            d = data.get(r.sym)
+            if d is None or len(d) < 60:
+                try:
+                    d, _ = fetch_single(r.sym)
+                except Exception:
+                    d = pd.DataFrame()
+            if d.empty or len(d) < 60:
+                rows.append(dict(id=r.id, code=r.sym, action="NO DATA", est_days_left=None, pnl_rm=None, notes="Fetch failed"))
+                continue
+            c = d.Close
+            e20_v = float(c.ewm(span=20).mean().iat[-1])
+            e50_v = float(c.ewm(span=50).mean().iat[-1])
+            atr_v = float(pd.concat([d.High - d.Low, (d.High - c.shift()).abs(), (d.Low - c.shift()).abs()], axis=1).max(axis=1).rolling(14).mean().iat[-1])
+            g = c.diff()
+            rsi_v = float((100 - 100 / (1 + g.clip(lower=0).ewm(alpha=1/14).mean() / (-g.clip(upper=0)).ewm(alpha=1/14).mean())).iat[-1])
+            px = float(c.iat[-1])
+            entry_dt = pd.to_datetime(r.entry_date).tz_localize("Asia/Kuala_Lumpur") if pd.to_datetime(r.entry_date).tzinfo is None else pd.to_datetime(r.entry_date)
+            days_held = max(0, len(pd.bdate_range(entry_dt.normalize(), now_my)) - 1)
+            clean = re.sub(r"\b(Berhad|Bhd)\b\.?", "", str(r.name or r.sym)).strip()
+            red_hit = any(tag(x) == "RED" for x, _ in news(f'"{clean}" Malaysia'))
+            action, est_left, notes = position_advice(px, float(r.entry_px), float(r.sl_px), float(r.tp_px), e20_v, e50_v, rsi_v, days_held, hold, red_hit, atr_v)
+            q = int(r.lots) * 100
+            pnl_rm = (px * q - fees(px * q)) - (float(r.entry_px) * q + fees(float(r.entry_px) * q))
+            rows.append(dict(
+                id=r.id, code=r.sym, lots=int(r.lots), entry=round(float(r.entry_px), 3),
+                now=round(px, 3), pnl_rm=round(pnl_rm, 2), days_held=days_held,
+                est_days_left=est_left, action=action, notes=", ".join(notes),
+            ))
+        pos_df = pd.DataFrame(rows)
+        st.dataframe(pos_df.drop(columns=["id"]), hide_index=True, use_container_width=True)
+
+        close_id = st.selectbox("Mark position as closed", open_port["id"].tolist(), format_func=lambda x: x)
+        if st.button("Close selected position"):
+            port.loc[port["id"] == close_id, "status"] = "CLOSED"
+            port.to_csv(PORT, index=False)
+            st.rerun()
+
+    st.download_button("Backup positions CSV", port.to_csv(index=False), "portfolio_log.csv")
+    up_port = st.file_uploader("Restore positions CSV", type="csv", key="up_port")
+    if up_port:
+        restored = pd.read_csv(up_port)
+        pd.concat([restored, port], ignore_index=True).drop_duplicates(["id"]).to_csv(PORT, index=False)
+        st.rerun()
 
 with t1:
     st.caption(f"Based on candles up to {end:%d %b %Y}. Orders are for the next trading session.")
@@ -508,7 +620,7 @@ with t1:
         a.metric("Capital needed", f"RM {cost:,.2f}")
         b.metric("Net profit at TP", f"RM {p.tp * q - fees(p.tp * q) - cost:,.2f}")
         c3.metric("Net loss at SL", f"RM {cost - (p.sl - T) * q + fees((p.sl - T) * q):,.2f}")
-        d4.metric("Sell by", f"Trading day {hold}")
+        d4.metric("Hard cap", f"{hold} trading days")
         st.line_chart(data[code].Close.tail(120))
         show_news(news(f'"{re.sub(r"(Berhad|Bhd)", "", names[code]).strip()}" Malaysia'))
         st.markdown(f"[Chart and announcements](https://www.klsescreener.com/v2/stocks/view/{code[:4]})")
