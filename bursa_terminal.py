@@ -461,14 +461,33 @@ with t0:
         else:
             per_share_risk = max(tick, entry - sl + tick)
             fit = max(1, int(risk_rm // (per_share_risk * 100)))
-            lots = st.number_input(f"Lots (100 shares each) for {sym_in}. Max loss RM {risk_rm} allows ~{fit}", 1, 100000, fit, key=f"lots_{sym_in}")
+            lots = st.number_input(
+                f"Lots (100 shares each) for {sym_in}. Max loss RM {risk_rm} allows ~{fit}",
+                1, 100000, fit, key=f"lots_{sym_in}",
+            )
             q = lots * 100
             cost = entry * q + fees(entry * q)
-            p1, p2, p3, p4 = st.columns(4)
+
+            entry_dt = pd.Timestamp.now(tz="Asia/Kuala_Lumpur").normalize()
+            if entry_dt.weekday() >= 5:
+                entry_dt = entry_dt + pd.offsets.BDay(1)
+            exit_by_dt = entry_dt + pd.offsets.BDay(int(hold))
+            settle_dt = entry_dt + pd.offsets.BDay(2)
+
+            win_days = bt[bt["how"] == "TP"]["days"] if not bt.empty else pd.Series(dtype=float)
+            med_tp_days = f"~{int(round(win_days.median()))}d" if len(win_days) >= 5 else "N/A"
+
+            p1, p2, p3, p4, p5 = st.columns(5)
             p1.metric("Planned Entry", f"RM {entry:.3f}", f"SL {sl:.3f} | TP {tp:.3f}")
-            p2.metric("Capital needed", f"RM {cost:,.2f}")
-            p3.metric("Net profit @ TP", f"RM {tp * q - fees(tp * q) - cost:,.2f}")
-            p4.metric("Net loss @ SL", f"RM {cost - ((sl - tick) * q - fees((sl - tick) * q)):,.2f}")
+            p2.metric("Capital needed", f"RM {cost:,.2f}", f"Settle ~{settle_dt:%d %b}")
+            p3.metric("Net profit @ TP", f"RM {tp * q - fees(tp * q) - cost:,.2f}", f"Median TP: {med_tp_days}")
+            p4.metric("Net loss @ SL", f"RM {cost - ((sl - tick) * q - fees((sl - tick) * q)):,.2f}", f"Max hold: {hold}d")
+            p5.metric("Exit Deadline", f"{exit_by_dt:%d %b}", f"{hold} trading days")
+
+            st.caption(
+                f"Anti-FOMO Time Stop: Hold max **{hold} trading days** (exit by **{exit_by_dt:%a, %d %b %Y}** "
+                f"if neither TP nor SL triggers; Bursa cash settlement is typically T+2). Never move SL lower to avoid FOMO."
+            )
 
 with t1:
     st.caption(f"Based on candles up to {end:%d %b %Y}. Orders are for the next trading session.")
